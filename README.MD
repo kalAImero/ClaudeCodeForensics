@@ -1,5 +1,8 @@
 # cc_forensics.py
 
+#Update 07.12.26
+Added a Velociraptor Artefact that pulls and parses the mentioned files via VQL.
+
 ## Preface
 As a blueteamer - ever had malicous or strange claude.exe or claude-code behavior due to vibecodings of users on a host and were wondering: 
 "WHY is he doing that?!". "WHAT god-forsaken prompt could have made him execute a password-dump/reading sensitive files or just persisting itself like malware?".
