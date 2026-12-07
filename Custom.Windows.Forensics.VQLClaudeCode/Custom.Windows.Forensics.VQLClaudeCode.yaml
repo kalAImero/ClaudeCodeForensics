@@ -1,0 +1,530 @@
+name: Custom.Windows.Forensics.VQLClaudeCode
+author: Gideon-KalAImero
+version: 0.1
+description: |
+  Disclaimer: This Playbook was generated primarly by Vibecoding. Hence 0.1 Status.
+
+  Topic: Forensic of Claude Code usage, parsed natively in VQL.
+  Goal: To speed up a claude code or claude.exe related anomaly/alert investigation by getting context particularly user-prompts and AI replys and Tool/MCP interactions, via the endpoint, were claude-code is used.
+  Example: typical EDR alert: claude.exe is opening powershell or reading sensitive files and executing suspicious processes. Open questions: "why". This is visibile in the conversation and reasoning between the user and claude-code.
+  
+  Note: This Artefact is the VQL port of the main outputs of my cc_forensics.py (see https://github.com/kalAImero/ClaudeCodeForensics) which also provides the human readable claude-code transcript/conversations markup-files. 
+
+  This artefact is a forensic file aquisitioner and parser, works for Claude-Code (windows). Tested with Visual Studio Claude Code Integration, Claude-Desktop Natively calling Claude-Code etc. (note that claude-desktop only forensics, is not included yet - on it)
+  It reads the session files and history files of the claude code sessions (basically the artefacts to build the memory of claude code for a smooth user interaction)
+  Outputs are the artefacts pulled and parsed:  user prompts, user- and AI conversations, models used, tool/mcp calls, timelines, detailed input/output of command execution (e.g. sandbox or folder entitlement on the host) results, incl. a small IOCs extracted parsing (domains). 
+  Note: That there are way more artefacts available for claude-code (and claude desktop) investigations but I present the quick wins that are often needed for an investigation.
+ 
+
+  github Repo: https://github.com/kalAImero/ClaudeCodeForensics
+
+  Testset:
+  Windows Client (W10/W11)
+  Tested via Claude Code 2.1.337 (VisualStudio Integration but also Claude-Desktop/Code Bundle etc.)
+
+  Reads, per user profile:
+    .claude\projects\<project>\<session>.jsonl                  transcripts
+    .claude\projects\<project>\<session>\subagents\*.jsonl     subagent transcripts
+    .claude\projects\<project>\<session>\subagents\*.meta.json subagent metadata
+    .claude\history.jsonl                                        interactive prompt history
+    .claude\file-history\<session>\*                             Edit/Write backups (optional)
+
+  Result tabs:
+    Sessions      one row per session: time range, cwd, version, models, identity, cost
+    Prompts       transcript prompts, queued/headless prompts, history.jsonl
+    ToolCalls     every tool call with its result, stdout/stderr, error flag and
+                  the human prompt that caused it (via promptId, where recorded)
+    McpCalls      MCP / server-side / network / scheduling calls only
+    FileOps       Write/Edit/Read calls, file-history versions, external edits,
+                  backup files on disk (with CollectFileHistory)
+    Subagents     subagents from meta.json, linked to the spawning Agent call
+    Capabilities  tools, MCP servers, skills and agent types AVAILABLE to the model
+    Timeline      prompts, tool calls/results, assistant text, errors, mode changes
+    IOCs          URLs, IPs, UNC paths, domains in prompts, tool inputs and outputs
+    Manifest      SHA-256 of every input file (+ upload of the raw files)
+
+  Not included (use cc_forensics.py on the uploaded files): readable
+  transcripts, parse errors, parentUuid-chain root prompts, report.md.
+
+  .credentials.json and the rest of .claude are never read.
+
+type: CLIENT
+
+precondition: SELECT OS FROM info() WHERE OS = 'windows'
+
+parameters:
+  - name: UserName
+    description: |
+      Optional. Profile folder name(s), comma-separated (e.g. alice or
+      alice,bob). Empty = all users.
+  - name: ProfileRoot
+    default: C:\Users
+  - name: UploadFiles
+    type: bool
+    default: Y
+    description: Upload the raw input files (evidence copy, see Manifest).
+  - name: CollectFileHistory
+    type: bool
+    description: Also hash, list and upload .claude\file-history backups (can be large).
+  - name: SummaryLength
+    type: int
+    default: 300
+    description: Max characters of the Summary column in the Timeline.
+
+sources:
+  - name: Sessions
+    query: |
+      -- ======================= shared definitions (all sources run serially in one scope)
+      LET UserGlob = if(condition=UserName,
+                        then='{' + regex_replace(source=UserName, re='\\s*,\\s*', replace=',') + '}',
+                        else='*')
+      LET ClaudeDirGlob = ProfileRoot + '/' + UserGlob + '/.claude'
+
+      -- transcripts: <user>\.claude\projects\<project>\<session>.jsonl
+      LET SessionFiles = SELECT OSPath, Size, Mtime, Btime,
+               OSPath.Dirname.Dirname.Dirname.Dirname.Basename AS User,
+               OSPath.Dirname.Basename AS Project,
+               FALSE AS IsSubagent
+        FROM glob(globs=ClaudeDirGlob + '/projects/*/*.jsonl')
+
+      -- subagents: <user>\.claude\projects\<project>\<session>\subagents\agent-x.jsonl
+      LET SubagentFiles = SELECT OSPath, Size, Mtime, Btime,
+               OSPath.Dirname.Dirname.Dirname.Dirname.Dirname.Dirname.Basename AS User,
+               OSPath.Dirname.Dirname.Dirname.Basename AS Project,
+               TRUE AS IsSubagent
+        FROM glob(globs=ClaudeDirGlob + '/projects/*/*/subagents/*.jsonl')
+
+      LET JsonlFiles <= SELECT * FROM chain(a=SessionFiles, b=SubagentFiles)
+
+      LET Records = SELECT * FROM foreach(row=JsonlFiles, query={
+          SELECT User, Project, IsSubagent,
+                 OSPath.Basename AS SourceFile,
+                 sessionId || regex_replace(source=OSPath.Basename, re='\\.jsonl$', replace='') AS SessionId,
+                 if(condition=timestamp, then=timestamp(string=timestamp)) AS Time,
+                 *
+          FROM parse_jsonl(filename=OSPath)
+        })
+
+      -- text of a message / tool_result content (string or list of blocks)
+      LET TextOf(C) = if(condition=typeof(a=C) = 'string', then=C,
+          else=join(sep='\n', array=filter(list=C,
+                 condition='x=>x.type = "text" AND NOT x.text =~ "^<ide_"').text))
+
+      LET Uniq(L) = SELECT _value FROM foreach(row=L) WHERE _value GROUP BY _value
+      LET J(L) = join(array=Uniq(L=L)._value, sep='; ')
+
+      LET Category(Type, Name) = if(
+          condition=Type = 'mcp_tool_use' OR Name =~ '^mcp__', then='mcp',
+          else=if(condition=Type = 'server_tool_use', then='server-side',
+          else=if(condition=Name =~ '^(Agent|Task)$', then='subagent',
+          else=if(condition=Name =~ '^(Bash|PowerShell|BashOutput|KillShell|Monitor)$', then='shell',
+          else=if(condition=Name =~ '^(Write|Edit|MultiEdit|Read|NotebookEdit|Glob|Grep|LS)$', then='file',
+          else=if(condition=Name =~ '^(WebFetch|WebSearch)$', then='network',
+          else=if(condition=Name =~ '^(CronCreate|CronDelete|RemoteTrigger|PushNotification|SendMessage)$',
+                  then='remote/scheduling', else='builtin')))))))
+
+      -- ---------- prompts
+      LET HumanPrompts = SELECT Time, User, Project, SessionId,
+               agentId AS AgentId, IsSubagent, 'transcript' AS Source,
+               if(condition=origin, then=serialize(item=origin, format='json'),
+                  else=if(condition=isSidechain, then='subagent-task', else='')) AS Origin,
+               permissionMode AS PermissionMode,
+               TextOf(C=message.content) AS Prompt,
+               uuid AS Uuid, promptId AS PromptId, SourceFile
+        FROM Records
+        WHERE type = 'user' AND NOT isMeta
+          AND ( typeof(a=message.content) = 'string'
+             OR ( NOT filter(list=message.content, condition='x=>x.type = "tool_result"')
+                  AND filter(list=message.content,
+                             condition='x=>x.type = "text" AND NOT x.text =~ "^<ide_"') ) )
+
+      LET QueuedPrompts = SELECT Time, User, Project, SessionId,
+               agentId AS AgentId, IsSubagent, 'transcript:queue-operation' AS Source,
+               'queued input (headless -p/SDK, or typed while busy)' AS Origin,
+               '' AS PermissionMode, str(str=content) AS Prompt,
+               uuid AS Uuid, '' AS PromptId, SourceFile
+        FROM Records
+        WHERE type = 'queue-operation' AND operation = 'enqueue' AND content
+
+      LET QueuedCommands = SELECT Time, User, Project, SessionId,
+               agentId AS AgentId, IsSubagent, 'transcript:queued_command' AS Source,
+               serialize(item=attachment.origin, format='json') AS Origin,
+               '' AS PermissionMode, attachment.prompt AS Prompt,
+               uuid AS Uuid, '' AS PromptId, SourceFile
+        FROM Records
+        WHERE type = 'attachment' AND attachment.type = 'queued_command'
+
+      LET HistoryFiles = SELECT OSPath, Size, Mtime, Btime,
+               OSPath.Dirname.Dirname.Basename AS User,
+               '' AS Project, FALSE AS IsSubagent
+        FROM glob(globs=ClaudeDirGlob + '/history.jsonl')
+
+      LET HistoryPrompts = SELECT * FROM foreach(row=HistoryFiles, query={
+          SELECT timestamp(epoch=timestamp) AS Time, User,
+                 project AS Project, sessionId AS SessionId,
+                 '' AS AgentId, FALSE AS IsSubagent, 'history.jsonl' AS Source,
+                 'interactive' AS Origin, '' AS PermissionMode,
+                 display + if(condition=pastedContents,
+                              then='\n[pasted] ' + serialize(item=pastedContents, format='json'),
+                              else='') AS Prompt,
+                 '' AS Uuid, '' AS PromptId, 'history.jsonl' AS SourceFile
+          FROM parse_jsonl(filename=OSPath)
+        })
+
+      LET AllPrompts = SELECT * FROM chain(
+          a=HumanPrompts, b=QueuedPrompts, c=QueuedCommands, d=HistoryPrompts)
+
+      -- promptId -> human prompt
+      LET PromptById <= memoize(key='PromptId',
+          query={ SELECT PromptId, Prompt, Time FROM HumanPrompts WHERE PromptId })
+
+      -- ---------- tool results (user records), keyed by tool_use_id
+      LET ToolResults = SELECT * FROM foreach(
+          row={
+            SELECT Time AS RTime, promptId AS RPromptId, toolUseResult AS TUR,
+                   permissionDecision AS RPermission, sandboxed AS RSandboxed,
+                   message.content AS Blocks
+            FROM Records
+            WHERE type = 'user' AND typeof(a=message.content) != 'string'
+          },
+          query={
+            SELECT tool_use_id AS ToolUseId, RTime, RPromptId,
+                   is_error AS IsError, TextOf(C=content) AS Result,
+                   TUR.stdout AS Stdout, TUR.stderr AS Stderr,
+                   TUR.interrupted AS Interrupted, TUR.agentId AS SpawnedAgentId,
+                   RPermission, RSandboxed
+            FROM foreach(row=Blocks)
+            WHERE type =~ 'tool_result$'
+          })
+
+      LET ResultById <= memoize(key='ToolUseId', query=ToolResults)
+
+      -- ---------- tool calls (assistant records)
+      LET ToolCallsRaw = SELECT * FROM foreach(
+          row={
+            SELECT Time AS CTime, User AS CUser, Project AS CProject,
+                   SessionId AS CSession, agentId AS CAgent, IsSubagent AS CIsSub,
+                   message.model AS CModel, requestId AS CRequest,
+                   SourceFile AS CSource, message.content AS Blocks
+            FROM Records
+            WHERE type = 'assistant' AND typeof(a=message.content) != 'string'
+          },
+          query={
+            SELECT CTime AS Time, CUser AS User, CProject AS Project,
+                   CSession AS SessionId, CAgent AS AgentId, CIsSub AS IsSubagent,
+                   name AS Tool, type AS BlockType, id AS ToolUseId,
+                   server_name AS ServerName, input AS _Input,
+                   CModel AS Model, CRequest AS RequestId, CSource AS SourceFile,
+                   get(item=ResultById, field=id) AS _R
+            FROM foreach(row=Blocks)
+            WHERE type =~ 'tool_use$'
+          })
+
+      LET ToolCalls = SELECT Time, User, Project, SessionId, AgentId, IsSubagent,
+               Tool, Category(Type=BlockType, Name=Tool) AS Category,
+               ServerName || if(condition=Tool =~ '^mcp__',
+                   then=regex_replace(source=Tool, re='^mcp__(.+?)__.*$', replace='$1'),
+                   else='') AS McpServer,
+               _Input.command AS Command, _Input.description AS Description,
+               serialize(item=_Input, format='json') AS Input,
+               _R.RTime AS ResultTime, _R.IsError AS IsError,
+               _R.Stdout AS Stdout, _R.Stderr AS Stderr, _R.Result AS Result,
+               _R.Interrupted AS Interrupted, _R.SpawnedAgentId AS SpawnedAgentId,
+               if(condition=_R.RPermission,
+                  then=serialize(item=_R.RPermission, format='json')) AS PermissionDecision,
+               _R.RSandboxed AS Sandboxed,
+               get(item=PromptById, field=_R.RPromptId).Prompt AS RootPrompt,
+               ToolUseId, BlockType, Model, RequestId, SourceFile, _Input
+        FROM ToolCallsRaw
+
+      LET ToolCallById <= memoize(key='ToolUseId', query=ToolCalls)
+
+      -- ======================= Sessions
+      LET FarFuture <= timestamp(string='3000-01-01T00:00:00Z')
+      LET SessionAgg = SELECT User, Project, SessionId,
+               min(item=Time || FarFuture) AS FirstSeen, max(item=Time) AS LastSeen,
+               count() AS Records,
+               sum(item=if(condition=IsSubagent, then=1, else=0)) AS SubagentRecords,
+               enumerate(items=aiTitle) AS _Title,
+               enumerate(items=cwd) AS _Cwd,
+               enumerate(items=entrypoint) AS _Entry,
+               enumerate(items=version) AS _Version,
+               enumerate(items=gitBranch) AS _Branch,
+               enumerate(items=message.model) AS _Models,
+               enumerate(items=permissionMode) AS _PermMode,
+               enumerate(items=attachment.snapshot.osVersion) AS _OS,
+               enumerate(items=accountUuid || ownerAccountUuid) AS _Account,
+               enumerate(items=organizationUuid || ownerOrganizationUuid
+                               || attachment.organizationUuid) AS _Org,
+               enumerate(items=bridgeSessionId) AS _Bridge,
+               enumerate(items=if(condition=type = 'api-request-route',
+                                  then=format(format='%v/%v', args=[provider, credential]))) AS _Auth,
+               enumerate(items=if(condition=type = 'attachment' AND attachment.type = 'session_context',
+                  then=parse_string_with_regex(
+                         string=serialize(item=attachment.context, format='json'),
+                         regex='(?P<Email>[\\w.+-]+@[\\w-]+\\.[\\w.-]+)').Email)) AS _Email,
+               enumerate(items=if(condition=type = 'derived-from',
+                  then=serialize(item=sessions, format='json'))) AS _Parent,
+               enumerate(items=totalCostUSD) AS _Cost,
+               enumerate(items=SourceFile) AS _Files
+        FROM Records
+        GROUP BY User, Project, SessionId
+
+      SELECT User, Project, SessionId, FirstSeen, LastSeen, Records, SubagentRecords,
+             J(L=_Title) AS Title, J(L=_Cwd) AS Cwd, J(L=_Entry) AS Entrypoint,
+             J(L=_Version) AS Version, J(L=_Branch) AS GitBranch, J(L=_Models) AS Models,
+             J(L=_PermMode) AS PermissionMode, J(L=_OS) AS OS,
+             J(L=_Email) AS Email, J(L=_Account) AS AccountUuid, J(L=_Org) AS OrganizationUuid,
+             J(L=_Bridge) AS BridgeSessionId, J(L=_Auth) AS Auth,
+             J(L=_Parent) AS ParentSession, J(L=_Cost) AS CostUSD, J(L=_Files) AS Files
+      FROM SessionAgg
+      ORDER BY FirstSeen
+
+  - name: Prompts
+    query: |
+      SELECT * FROM AllPrompts ORDER BY Time
+
+  - name: ToolCalls
+    query: |
+      SELECT * FROM ToolCalls ORDER BY Time
+
+  - name: McpCalls
+    query: |
+      SELECT * FROM ToolCalls
+      WHERE Category =~ '^(mcp|server-side|network|remote/scheduling)$'
+      ORDER BY Time
+
+  - name: FileOps
+    query: |
+      LET ToolFileOps = SELECT Time, User, Project, SessionId, AgentId,
+               Tool AS Op, _Input.file_path || _Input.notebook_path AS Path,
+               '' AS Version, '' AS BackupFileName,
+               ToolUseId, RootPrompt,
+               format(format='%.2000s', args=str(str=_Input.content || _Input.new_string || '')) AS Detail,
+               SourceFile
+        FROM ToolCalls
+        WHERE Tool =~ '^(Write|Edit|MultiEdit|Read|NotebookEdit)$'
+
+      -- snapshots repeat every tracked file -> one row per (session, path, version)
+      LET SnapshotOps = SELECT * FROM foreach(
+          row={
+            SELECT Time AS STime, User AS SUser, Project AS SProject, SessionId AS SSession,
+                   SourceFile AS SSource, snapshot.trackedFileBackups AS TFB
+            FROM Records WHERE type = 'file-history-snapshot'
+          },
+          query={
+            SELECT if(condition=_value.backupTime, then=timestamp(string=_value.backupTime),
+                      else=STime) AS Time,
+                   SUser AS User, SProject AS Project, SSession AS SessionId, '' AS AgentId,
+                   'file-history' AS Op, _key AS Path, _value.version AS Version,
+                   _value.backupFileName || '(none - file did not exist before)' AS BackupFileName,
+                   '' AS ToolUseId, '' AS RootPrompt, '' AS Detail, SSource AS SourceFile
+            FROM items(item=TFB)
+          })
+
+      LET DeltaOps = SELECT if(condition=backup.backupTime, then=timestamp(string=backup.backupTime),
+                                else=Time) AS Time,
+               User, Project, SessionId, '' AS AgentId,
+               'file-history' AS Op, trackingPath AS Path, backup.version AS Version,
+               backup.backupFileName || '(none - file did not exist before)' AS BackupFileName,
+               '' AS ToolUseId, '' AS RootPrompt, '' AS Detail, SourceFile
+        FROM Records WHERE type = 'file-history-delta'
+
+      LET HistoryOps = SELECT * FROM chain(a=SnapshotOps, b=DeltaOps)
+        GROUP BY SessionId, Path, Version
+
+      LET ExternalEdits = SELECT Time, User, Project, SessionId, agentId AS AgentId,
+               'user/external edit noticed' AS Op, attachment.filename AS Path,
+               '' AS Version, '' AS BackupFileName, '' AS ToolUseId, '' AS RootPrompt,
+               format(format='%.2000s', args=str(str=attachment.snippet || '')) AS Detail,
+               SourceFile
+        FROM Records
+        WHERE type = 'attachment' AND attachment.type = 'edited_text_file'
+
+      -- backup files on disk (only with CollectFileHistory)
+      LET PathByBackup <= memoize(key='BackupFileName',
+          query={ SELECT BackupFileName, Path FROM HistoryOps })
+
+      LET BackupFiles = SELECT Mtime AS Time,
+               OSPath.Dirname.Dirname.Dirname.Dirname.Basename AS User, '' AS Project,
+               OSPath.Dirname.Basename AS SessionId, '' AS AgentId,
+               'backup file on disk' AS Op,
+               get(item=PathByBackup, field=OSPath.Basename).Path || '(unknown path)' AS Path,
+               regex_replace(source=OSPath.Basename, re='^.*@v', replace='') AS Version,
+               OSPath.Basename AS BackupFileName, '' AS ToolUseId, '' AS RootPrompt,
+               format(format='sha256=%v bytes=%v file=%v',
+                      args=[hash(path=OSPath).SHA256, Size, OSPath]) AS Detail,
+               if(condition=UploadFiles, then=upload(file=OSPath).Path, else='') AS SourceFile
+        FROM glob(globs=ClaudeDirGlob + '/file-history/*/*')
+        WHERE NOT IsDir AND CollectFileHistory
+
+      SELECT * FROM chain(a=ToolFileOps, b=HistoryOps, c=ExternalEdits, d=BackupFiles)
+      ORDER BY Time
+
+  - name: Subagents
+    query: |
+      LET MetaFiles = SELECT OSPath, Size, Mtime, Btime,
+               OSPath.Dirname.Dirname.Dirname.Dirname.Dirname.Dirname.Basename AS User,
+               OSPath.Dirname.Dirname.Dirname.Basename AS Project,
+               OSPath.Dirname.Dirname.Basename AS SessionId,
+               regex_replace(source=OSPath.Basename,
+                             re='^agent-|\\.meta\\.json$', replace='') AS AgentId,
+               TRUE AS IsSubagent
+        FROM glob(globs=ClaudeDirGlob + '/projects/*/*/subagents/*.meta.json')
+
+      LET Metas = SELECT User, Project, SessionId, AgentId,
+               parse_json(data=read_file(filename=OSPath)) AS M,
+               OSPath.Basename AS SourceFile
+        FROM MetaFiles
+
+      LET WithParent = SELECT *, get(item=ToolCallById, field=M.toolUseId) AS _P FROM Metas
+
+      SELECT _P.Time AS SpawnTime, User, Project, SessionId, AgentId,
+             M.agentType AS AgentType, M.isBuiltIn AS IsBuiltIn,
+             M.description AS Description, M.model AS Model,
+             M.spawnDepth AS SpawnDepth, M.requestNonInteractive AS NonInteractive,
+             M.finished AS Finished,
+             M.toolUseId AS ParentToolUseId,
+             _P._Input.prompt AS TaskPrompt, _P.RootPrompt AS RootPrompt,
+             serialize(item=M, format='json') AS Meta, SourceFile
+      FROM WithParent
+      ORDER BY SpawnTime
+
+  - name: Capabilities
+    query: |
+      LET Attach(T) = SELECT Time AS ATime, User AS AUser, Project AS AProject,
+               SessionId AS ASession, attachment AS A
+        FROM Records WHERE type = 'attachment' AND attachment.type = T
+
+      LET ListCaps(T, Field, Kind) = SELECT * FROM foreach(row=Attach(T=T), query={
+          SELECT ATime AS Time, AUser AS User, AProject AS Project, ASession AS SessionId,
+                 if(condition=Kind = 'tool' AND _value =~ '^mcp__', then='mcp_tool', else=Kind) AS Kind,
+                 _value AS Name,
+                 if(condition=_value =~ '^mcp__',
+                    then=regex_replace(source=_value, re='^mcp__(.+?)__.*$', replace='$1'),
+                    else='') AS McpServer
+          FROM foreach(row=get(item=A, field=Field))
+        })
+
+      LET Skills = SELECT * FROM foreach(row=Attach(T='skill_listing'), query={
+          SELECT ATime AS Time, AUser AS User, AProject AS Project, ASession AS SessionId,
+                 'skill/plugin' AS Kind,
+                 regex_replace(source=_value, re='^-\\s+([^:]+):.*$', replace='$1') AS Name,
+                 '' AS McpServer
+          FROM foreach(row=split(string=str(str=A.content), sep='\n'))
+          WHERE _value =~ '^-\\s+[^:]+:'
+        })
+
+      SELECT * FROM chain(
+          a=ListCaps(T='deferred_tools_delta', Field='addedNames', Kind='tool'),
+          b=ListCaps(T='mcp_instructions_delta', Field='addedNames', Kind='mcp_server'),
+          c=ListCaps(T='agent_listing_delta', Field='addedTypes', Kind='agent_type'),
+          d=Skills)
+      GROUP BY SessionId, Kind, Name
+
+  - name: Timeline
+    query: |
+      LET S(X) = format(format='%.' + str(str=SummaryLength) + 's', args=str(str=X || ''))
+
+      LET TlPrompts = SELECT Time, User, Project, SessionId, AgentId,
+               'prompt (' + Source + ')' AS Event,
+               if(condition=AgentId, then='subagent:' + AgentId, else='human') AS Actor,
+               '' AS Tool, S(X=Prompt) AS Summary, SourceFile
+        FROM AllPrompts
+
+      LET TlCalls = SELECT Time, User, Project, SessionId, AgentId, 'tool_call' AS Event,
+               if(condition=AgentId, then='subagent:' + AgentId, else='model') AS Actor,
+               Tool, S(X=Command || Description || Input) AS Summary, SourceFile
+        FROM ToolCalls
+
+      LET TlResults = SELECT ResultTime AS Time, User, Project, SessionId, AgentId,
+               'tool_result' AS Event, 'system' AS Actor, Tool,
+               S(X=if(condition=IsError, then='ERROR: ', else='') + str(str=Result || '')) AS Summary,
+               SourceFile
+        FROM ToolCalls WHERE ResultTime
+
+      LET TlText = SELECT * FROM foreach(
+          row={
+            SELECT Time AS T, User AS U, Project AS P, SessionId AS SID, agentId AS AID,
+                   SourceFile AS SF, message.content AS Blocks
+            FROM Records
+            WHERE type = 'assistant' AND typeof(a=message.content) != 'string'
+          },
+          query={
+            SELECT T AS Time, U AS User, P AS Project, SID AS SessionId, AID AS AgentId,
+                   'assistant_text' AS Event,
+                   if(condition=AID, then='subagent:' + AID, else='model') AS Actor,
+                   '' AS Tool, S(X=text) AS Summary, SF AS SourceFile
+            FROM foreach(row=Blocks)
+            WHERE type = 'text' AND text
+          })
+
+      LET TlSystem = SELECT Time, User, Project, SessionId, agentId AS AgentId,
+               if(condition=type =~ 'mode$', then='permission_mode',
+                  else=if(condition=subtype = 'local_command', then='slash_command',
+                  else='error')) AS Event,
+               if(condition=subtype = 'local_command', then='human', else='system') AS Actor,
+               '' AS Tool,
+               S(X=if(condition=type =~ 'mode$', then=permissionMode || mode,
+                    else=if(condition=subtype = 'local_command',
+                       then=regex_replace(source=str(str=content),
+                                          re='(?s)^.*<command-name>(.*?)</command-name>.*$',
+                                          replace='$1'),
+                    else=error.formatted || content))) AS Summary,
+               SourceFile
+        FROM Records
+        WHERE type = 'permission-mode'
+           OR (type = 'system' AND (subtype = 'local_command' OR subtype = 'api_error' OR level = 'error'))
+
+      SELECT * FROM chain(a=TlPrompts, b=TlCalls, c=TlResults, d=TlText, e=TlSystem)
+      ORDER BY Time
+
+  - name: IOCs
+    query: |
+      LET IocRegex = ('(?P<url>\\bhttps?://[^\\s"<>`)\\]}]+)',
+                      '(?P<ip>\\b(?:(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)\\.){3}(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)(?::\\d{1,5})?\\b)',
+                      '(?P<unc>\\\\\\\\[A-Za-z0-9._$-]+\\\\[^\\s"<>|]+)',
+                      '(?i)(?P<domain>\\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+(?:com|net|org|io|ai|dev|app|co|at|de|ch|eu|ru|cn|xyz|info|biz|cloud|sh|me|ly|gg|tk|top|site|online)\\b)')
+
+      LET Texts = SELECT * FROM chain(
+          a={ SELECT Time, User, SessionId, 'prompt (' + Source + ')' AS Context, Prompt AS Text
+              FROM AllPrompts },
+          -- %v instead of JSON: JSON doubles backslashes and C:\\Users would look like UNC
+          b={ SELECT Time, User, SessionId, 'tool input ' + Tool AS Context,
+                     format(format='%v', args=[_Input]) AS Text
+              FROM ToolCalls },
+          c={ SELECT ResultTime AS Time, User, SessionId, 'tool output ' + Tool AS Context,
+                     str(str=Result || '') + '\n' + str(str=Stdout || '') + '\n' + str(str=Stderr || '') AS Text
+              FROM ToolCalls WHERE ResultTime })
+
+      LET Hits = SELECT * FROM foreach(row=Texts, query={
+          SELECT Time, User, SessionId, Context,
+                 url || ip || unc || domain AS Value,
+                 if(condition=url, then='url', else=if(condition=ip, then='ip',
+                    else=if(condition=unc, then='unc', else='domain'))) AS Type
+          FROM parse_records_with_regex(file=Text, accessor='data', regex=IocRegex)
+        })
+
+      -- last filter: JSON-escaped local paths (C:\\Users\\...) look like UNC; named pipes stay in
+      SELECT Type, Value, count() AS Hits, min(item=Time) AS FirstSeen,
+             User, SessionId, enumerate(items=Context) AS SeenIn
+      FROM Hits
+      WHERE Value
+        AND NOT Value =~ '^(127\\.0\\.0\\.1|0\\.)'
+        AND NOT (Type = 'unc' AND Value =~ '(?i)^\\\\\\\\(Users|Windows|Program Files|ProgramData)\\\\')
+        AND NOT (Type = 'domain' AND lowcase(string=Value) =~
+                 '^(chcp|more|tree|format|mode|command|edit|sort|diskcomp|diskcopy)\\.com$')
+      GROUP BY Type, Value, SessionId
+      ORDER BY FirstSeen
+
+  - name: Manifest
+    query: |
+      LET MetaFilesM = SELECT OSPath, Size, Mtime, Btime,
+               OSPath.Dirname.Dirname.Dirname.Dirname.Dirname.Dirname.Basename AS User,
+               OSPath.Dirname.Dirname.Dirname.Basename AS Project, TRUE AS IsSubagent
+        FROM glob(globs=ClaudeDirGlob + '/projects/*/*/subagents/*.meta.json')
+
+      SELECT User, Project, OSPath, Size, Mtime, Btime,
+             hash(path=OSPath).SHA256 AS SHA256,
+             if(condition=UploadFiles, then=upload(file=OSPath, mtime=Mtime, btime=Btime)) AS Upload
+      FROM chain(a=JsonlFiles, b=MetaFilesM, c=HistoryFiles)
