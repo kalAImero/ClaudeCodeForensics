@@ -12,6 +12,7 @@ This python script extracts forensic data from Claude Code's local artifacts on 
 
 - Python 3.8+, standard library only. No install step.
 - Tested via Claude Code 2.1.337 (VisualStudio Integration but also Claude-Desktop Bundled etc.)
+- Tested with: Windows Client (10/11) - Data
 - Read-only: input files are opened read-only and hashed before parsing.
 - Works with the CLI, VS Code extension and headless (`claude -p` / SDK) transcript formats.
 - Made via AI Claude Slop&Vibecoding - use with caution/adapt as you want/might not work in a week anymore (I hope you see the joke between needing a Claude-Forensic Tool due to Vibecodings but coding it via Vibecoding) 
