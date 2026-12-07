@@ -21,6 +21,10 @@ This python script extracts forensic data from Claude Code's local artifacts on 
 - Made via AI Claude Slop&Vibecoding - use with caution/adapt as you want/might not work in a week anymore (I hope you see the joke between needing a Claude-Forensic Tool due to Vibecodings but coding it via Vibecoding) 
 - Note: there are way more artefacts (goldmine) within other Claude-Endpoint folders (particularly Claude-Desktop but thats another project)
 
+## What Is Custom.Windows.Forensics.VQLClaudeCode.yaml
+The Velociraptor Artefact YAML to be used as a CLient-Artefact. 
+It is the VQL ported version of the cc_forensics.py that works on pure VQL (not python scripts) and also does the pulling of the artefacts per host.
+
 ## Artifacts on the host
 Pull the following folders or files from the host to be analysed:
 | Artifact | Windows path | Content |
