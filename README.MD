@@ -1,7 +1,7 @@
 # cc_forensics.py
 
-#Update 07.12.26
-Added a Velociraptor Artefact that pulls and parses the mentioned files via VQL.
+## Update 07.12.26
+Added a Velociraptor Artefact that pulls and parses the mentioned files via VQL. So you can either use the python file (manual aquisiton + cc_forensic does the parsing) or the velociraptor artefact (the velo artefacts pulls it and parses it)
 
 ## Preface
 As a blueteamer - ever had malicous or strange claude.exe or claude-code behavior due to vibecodings of users on a host and were wondering: 
