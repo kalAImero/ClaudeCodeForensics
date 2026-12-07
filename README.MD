@@ -1,11 +1,21 @@
 # cc_forensics.py
 
-Extracts forensic data from Claude Code's local artifacts on a host: prompts, conversations, tool calls (shell, file, MCP, network), subagents, file-history backups, identities and IOCs. Output is CSV / Markdown for timeline work and SIEM import.
+## Preface
+As a blueteamer - ever had malicous or strange claude.exe or claude-code behavior due to vibecodings of users on a host and were wondering: 
+"WHY is he doing that?!". "WHAT god-forsaken prompt could have made him execute a password-dump/reading sensitive files or just persisting itself like malware?".
+As a blueteamer, we see "what" is happening but often not the "WHY". That is why we have nice stuff like browser forensics. To achieve context. The same can be done with Claude-Code. 
+The whole prompt-input/output chain is visible and the reasoning why Claude did x too - just as it is visible to the user but not the analyst/forensic expert. 
+
+
+## What Is cc_forensics.py
+This python script extracts forensic data from Claude Code's local artifacts on a host: prompts, conversations, tool calls (shell, file, MCP, network), subagents, file-history backups, identities and IOCs. Output is CSV / Markdown for timeline work and SIEM import.
 
 - Python 3.8+, standard library only. No install step.
 - Tested via Claude Code 2.1.337 (VisualStudio Integration but also Claude-Desktop Bundled etc.)
 - Read-only: input files are opened read-only and hashed before parsing.
 - Works with the CLI, VS Code extension and headless (`claude -p` / SDK) transcript formats.
+- Made via AI Claude Slop&Vibecoding - use with caution/adapt as you want/might not work in a week anymore (I hope you see the joke between needing a Claude-Forensic Tool due to Vibecodings but coding it via Vibecoding) 
+- Note: there are way more artefacts (goldmine) within other Claude-Endpoint folders (particularly Claude-Desktop but thats another project)
 
 ## Artifacts on the host
 Pull the following folders or files from the host to be analysed:
